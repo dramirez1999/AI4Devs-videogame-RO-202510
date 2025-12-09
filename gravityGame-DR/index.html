@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Gravity Runner</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700;900&display=swap');
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background-color: #050505;
+            overflow: hidden;
+            font-family: 'Orbitron', sans-serif;
+            color: #fff;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+
+        canvas {
+            display: block;
+        }
+
+        #ui-layer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            text-align: center;
+            text-shadow: 0 0 10px rgba(0, 255, 255, 0.7);
+        }
+
+        .hidden {
+            display: none !important;
+        }
+
+        h1 {
+            font-size: 4rem;
+            color: #0ff;
+            text-shadow: 0 0 20px #0ff, 0 0 40px #0ff;
+            margin-bottom: 20px;
+            letter-spacing: 5px;
+        }
+
+        p {
+            font-size: 1.5rem;
+            color: #fff;
+            margin-bottom: 10px;
+        }
+
+        .blink {
+            animation: blink 1s infinite;
+        }
+
+        @keyframes blink {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+
+        #score-hud {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            font-size: 2rem;
+            color: #f0f;
+            text-shadow: 0 0 10px #f0f;
+            pointer-events: none;
+        }
+
+        #controls-hint {
+            position: absolute;
+            bottom: 20px;
+            width: 100%;
+            text-align: center;
+            font-size: 1rem;
+            color: #aaa;
+            opacity: 0.7;
+        }
+
+        /* Scanline effect */
+        .scanlines {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            background: linear-gradient(
+                to bottom,
+                rgba(255,255,255,0),
+                rgba(255,255,255,0) 50%,
+                rgba(0,0,0,0.1) 50%,
+                rgba(0,0,0,0.1)
+            );
+            background-size: 100% 4px;
+            pointer-events: none;
+            z-index: 10;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="scanlines"></div>
+    <div id="score-hud" class="hidden">SCORE: 0</div>
+    
+    <div id="ui-layer">
+        <div id="start-screen">
+            <h1>GRAVITY RUNNER</h1>
+            <p class="blink">PRESS SPACE OR TAP TO START</p>
+        </div>
+        <div id="game-over-screen" class="hidden">
+            <h1 style="color: #f00; text-shadow: 0 0 20px #f00;">GAME OVER</h1>
+            <p id="final-score">SCORE: 0</p>
+            <p class="blink">PRESS SPACE TO RESTART</p>
+        </div>
+    </div>
+
+    <div id="controls-hint">SPACE / CLICK / TOUCH to Flip Gravity</div>
+
+    <canvas id="gameCanvas"></canvas>
+
+<script>
+/**
+ * GRAVITY RUNNER
+ * Single file implementation
+ */
+
+// --- CONFIGURATION ---
+const CONFIG = {
+    GRAVITY: 1800, // pixels per second squared
+    JUMP_FORCE: 0, // Not a jump, just gravity flip
+    PLAYER_SPEED: 0, // Player X speed (relative to world) - actually world moves
+    SCROLL_SPEED_START: 400, // pixels per second
+    SCROLL_ACCEL: 10, // pixels per second squared
+    PLAYER_X: 100,
+    PLAYER_SIZE: 30,
+    OBSTACLE_WIDTH: 40,
+    OBSTACLE_MIN_HEIGHT: 40,
+    OBSTACLE_MAX_HEIGHT: 150,
+    SPAWN_RATE_START: 1.5, // seconds
+    COLORS: {
+        PLAYER: '#0ff', // Cyan
+        OBSTACLE: '#f0f', // Magenta
+        BG: '#050505',
+        TEXT: '#fff'
+    }
+};
+
+// --- CLASSES ---
+
+class InputHandler {
+    constructor(game) {
+        this.game = game;
+        this.handleInput = this.handleInput.bind(this);
+        
+        window.addEventListener('keydown', (e) => {
+            if (e.code === 'Space') {
+                e.preventDefault(); // Prevent scrolling
+                this.handleInput();
+            }
+        });
+
+        window.addEventListener('mousedown', (e) => {
+            this.handleInput();
+        });
+
+        window.addEventListener('touchstart', (e) => {
+            e.preventDefault(); // Prevent default touch actions
+            this.handleInput();
+        }, { passive: false });
+    }
+
+    handleInput() {
+        if (this.game.state === 'START') {
+            this.game.start();
+        } else if (this.game.state === 'PLAYING') {
+            this.game.player.flipGravity();
+        } else if (this.game.state === 'GAMEOVER') {
+            this.game.restart();
+        }
+    }
+}
+
+class Player {
+    constructor(game) {
+        this.game = game;
+        this.size = CONFIG.PLAYER_SIZE;
+        this.x = CONFIG.PLAYER_X;
+        this.y = game.height / 2;
+        this.vy = 0;
+        this.gravityDir = 1; // 1 = down, -1 = up
+        this.color = CONFIG.COLORS.PLAYER;
+        this.trail = [];
+    }
+
+    update(dt) {
+        // Apply gravity
+        this.vy += CONFIG.GRAVITY * this.gravityDir * dt;
+        this.y += this.vy * dt;
+
+        // Floor/Ceiling collision
+        if (this.y + this.size > this.game.height) {
+            this.y = this.game.height - this.size;
+            this.vy = 0;
+        } else if (this.y < 0) {
+            this.y = 0;
+            this.vy = 0;
+        }
+
+        // Trail effect
+        this.trail.push({x: this.x, y: this.y, alpha: 1});
+        if (this.trail.length > 10) this.trail.shift();
+        this.trail.forEach(p => p.x -= this.game.scrollSpeed * dt); // Move trail with world
+    }
+
+    draw(ctx) {
+        // Draw Trail
+        this.trail.forEach((p, index) => {
+            ctx.fillStyle = `rgba(0, 255, 255, ${index / 10 * 0.5})`;
+            ctx.fillRect(p.x, p.y, this.size, this.size);
+        });
+
+        // Draw Player
+        ctx.fillStyle = this.color;
+        ctx.shadowBlur = 20;
+        ctx.shadowColor = this.color;
+        ctx.fillRect(this.x, this.y, this.size, this.size);
+        
+        // Inner light
+        ctx.fillStyle = '#fff';
+        ctx.shadowBlur = 0;
+        ctx.fillRect(this.x + 5, this.y + 5, this.size - 10, this.size - 10);
+    }
+
+    flipGravity() {
+        this.gravityDir *= -1;
+    }
+}
+
+class Obstacle {
+    constructor(game, x, isCeiling) {
+        this.game = game;
+        this.x = x;
+        this.width = CONFIG.OBSTACLE_WIDTH;
+        this.height = Math.random() * (CONFIG.OBSTACLE_MAX_HEIGHT - CONFIG.OBSTACLE_MIN_HEIGHT) + CONFIG.OBSTACLE_MIN_HEIGHT;
+        this.isCeiling = isCeiling;
+        this.y = isCeiling ? 0 : game.height - this.height;
+        this.markedForDeletion = false;
+    }
+
+    update(dt) {
+        this.x -= this.game.scrollSpeed * dt;
+        if (this.x + this.width < 0) {
+            this.markedForDeletion = true;
+        }
+    }
+
+    draw(ctx) {
+        ctx.fillStyle = CONFIG.COLORS.OBSTACLE;
+        ctx.shadowBlur = 15;
+        ctx.shadowColor = CONFIG.COLORS.OBSTACLE;
+        ctx.fillRect(this.x, this.y, this.width, this.height);
+        
+        // Detail
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(this.x, this.y, this.width, this.height);
+    }
+}
+
+class Game {
+    constructor() {
+        this.canvas = document.getElementById('gameCanvas');
+        this.ctx = this.canvas.getContext('2d');
+        this.width = this.canvas.width = window.innerWidth;
+        this.height = this.canvas.height = window.innerHeight;
+        
+        this.state = 'START'; // START, PLAYING, GAMEOVER
+        this.score = 0;
+        this.scrollSpeed = CONFIG.SCROLL_SPEED_START;
+        
+        this.player = new Player(this);
+        this.input = new InputHandler(this);
+        this.obstacles = [];
+        this.obstacleTimer = 0;
+        this.spawnInterval = CONFIG.SPAWN_RATE_START;
+
+        this.lastTime = 0;
+        
+        // UI Elements
+        this.uiStart = document.getElementById('start-screen');
+        this.uiGameOver = document.getElementById('game-over-screen');
+        this.uiScore = document.getElementById('score-hud');
+        this.elFinalScore = document.getElementById('final-score');
+
+        // Resize listener
+        window.addEventListener('resize', () => {
+            this.width = this.canvas.width = window.innerWidth;
+            this.height = this.canvas.height = window.innerHeight;
+            if (this.state === 'START') {
+                this.player.y = this.height / 2;
+            }
+        });
+
+        this.loop = this.loop.bind(this);
+        requestAnimationFrame(this.loop);
+    }
+
+    start() {
+        this.state = 'PLAYING';
+        this.uiStart.classList.add('hidden');
+        this.uiGameOver.classList.add('hidden');
+        this.uiScore.classList.remove('hidden');
+        this.score = 0;
+        this.scrollSpeed = CONFIG.SCROLL_SPEED_START;
+        this.obstacles = [];
+        this.player = new Player(this); // Reset player
+        this.lastTime = performance.now();
+    }
+
+    restart() {
+        this.start();
+    }
+
+    gameOver() {
+        this.state = 'GAMEOVER';
+        this.uiGameOver.classList.remove('hidden');
+        this.elFinalScore.textContent = `SCORE: ${Math.floor(this.score)}`;
+    }
+
+    update(dt) {
+        if (this.state !== 'PLAYING') return;
+
+        // Increase speed and score
+        this.scrollSpeed += CONFIG.SCROLL_ACCEL * dt;
+        this.score += this.scrollSpeed * dt * 0.01;
+        this.uiScore.textContent = `SCORE: ${Math.floor(this.score)}`;
+
+        this.player.update(dt);
+
+        // Obstacles
+        this.obstacleTimer += dt;
+        if (this.obstacleTimer > this.spawnInterval) {
+            this.spawnObstacle();
+            this.obstacleTimer = 0;
+            // Decrease spawn interval slightly to make it harder, clamped
+            this.spawnInterval = Math.max(0.5, 1.5 - (this.scrollSpeed - CONFIG.SCROLL_SPEED_START) / 1000);
+        }
+
+        this.obstacles.forEach(obs => obs.update(dt));
+        this.obstacles = this.obstacles.filter(obs => !obs.markedForDeletion);
+
+        // Collisions
+        this.checkCollisions();
+    }
+
+    spawnObstacle() {
+        // Randomly choose floor or ceiling or both (rarely)
+        const type = Math.random();
+        // Ensure obstacles are spawn far enough ahead
+        const spawnX = this.width + 100;
+
+        if (type < 0.45) {
+            // Floor
+            this.obstacles.push(new Obstacle(this, spawnX, false));
+        } else if (type < 0.9) {
+            // Ceiling
+            this.obstacles.push(new Obstacle(this, spawnX, true));
+        } else {
+            // Both (Gap) - Make sure there is a gap!
+            // Actually, for a simple runner, maybe just one at a time to avoid impossible situations for now
+            // Or simple logic:
+            if (Math.random() > 0.5) {
+                 this.obstacles.push(new Obstacle(this, spawnX, false));
+            } else {
+                 this.obstacles.push(new Obstacle(this, spawnX, true));
+            }
+        }
+    }
+
+    checkCollisions() {
+        // AABB Collision
+        for (const obs of this.obstacles) {
+            if (
+                this.player.x < obs.x + obs.width &&
+                this.player.x + this.player.size > obs.x &&
+                this.player.y < obs.y + obs.height &&
+                this.player.y + this.player.size > obs.y
+            ) {
+                this.gameOver();
+                break; // Stop checking
+            }
+        }
+    }
+
+    draw() {
+        // Clear background
+        this.ctx.fillStyle = CONFIG.COLORS.BG;
+        this.ctx.fillRect(0, 0, this.width, this.height);
+
+        // Draw Grid (Retro effect)
+        this.drawGrid();
+
+        this.player.draw(this.ctx);
+        this.obstacles.forEach(obs => obs.draw(this.ctx));
+    }
+
+    drawGrid() {
+        this.ctx.strokeStyle = 'rgba(0, 255, 255, 0.1)';
+        this.ctx.lineWidth = 1;
+        this.ctx.shadowBlur = 0;
+        
+        const gridSize = 50;
+        // Vertical lines moving left
+        const offset = (this.score * 100) % gridSize;
+        
+        for (let x = -offset; x < this.width; x += gridSize) {
+            this.ctx.beginPath();
+            this.ctx.moveTo(x, 0);
+            this.ctx.lineTo(x, this.height);
+            this.ctx.stroke();
+        }
+
+        // Horizontal lines (Floor/Ceiling emphasis)
+        this.ctx.beginPath();
+        this.ctx.moveTo(0, gridSize);
+        this.ctx.lineTo(this.width, gridSize);
+        this.ctx.stroke();
+
+        this.ctx.beginPath();
+        this.ctx.moveTo(0, this.height - gridSize);
+        this.ctx.lineTo(this.width, this.height - gridSize);
+        this.ctx.stroke();
+    }
+
+    loop(timestamp) {
+        const dt = (timestamp - this.lastTime) / 1000;
+        this.lastTime = timestamp;
+
+        if (this.state === 'PLAYING') {
+            this.update(dt);
+        }
+        this.draw();
+        
+        requestAnimationFrame(this.loop);
+    }
+}
+
+// Start Game
+window.onload = () => {
+    const game = new Game();
+};
+
+</script>
+</body>
+</html>
